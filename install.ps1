@@ -145,6 +145,67 @@ function Restore-DevBridgeService {
     }
 }
 
+# Read the running service's /api/status device_jobs_in_flight (issue #199):
+# its device jobs queued or running right now -- an eKasa receipt, a card
+# payment held until its commit, a file.write, the TIM safety balance.
+# Returns [pscustomobject]@{ Answered = [bool]; InFlight = [Nullable[int]];
+# Detail = [string] }: Answered $false = the dashboard did not answer;
+# Answered with InFlight $null = a service older than 0.8.100 (no such
+# field). Never throws.
+function Get-DevBridgeDeviceJobsInFlight {
+    param([string]$StatusUrl = "http://127.0.0.1:9120/api/status")
+    try {
+        $status = Invoke-RestMethod -Uri $StatusUrl -TimeoutSec 5
+    } catch {
+        return [pscustomobject]@{ Answered = $false; InFlight = $null; Detail = "dashboard $StatusUrl did not answer: $($_.Exception.Message)" }
+    }
+    if ($null -eq $status.device_jobs_in_flight) {
+        return [pscustomobject]@{ Answered = $true; InFlight = $null; Detail = "no device_jobs_in_flight in /api/status (service older than 0.8.100)" }
+    }
+    $n = [int]$status.device_jobs_in_flight
+    return [pscustomobject]@{ Answered = $true; InFlight = $n; Detail = "device_jobs_in_flight=$n" }
+}
+
+# The LAST check before the service stop (issue #199): store 460, 4.12.2026 --
+# the auto-update judged "idle" ~2.5 min before install.ps1 stopped the
+# service, and the stop cut an eKasa receipt mid-request. Polls the running
+# service every -PollSeconds while device jobs are in flight, up to
+# -TimeoutSeconds. Returns [pscustomobject]@{ Idle; Reason; Detail } with
+# Reason service-not-running | idle | unknown (a service older than 0.8.100
+# cannot say -- go ahead, refusing would block every upgrade to the fix) |
+# device-jobs-active (still busy) | status-unreadable (a running service whose
+# dashboard never answered within the wait) -- for the last two the caller
+# must NOT stop the service.
+function Wait-DevBridgeDeviceJobsIdle {
+    param(
+        [int]$TimeoutSeconds = 120,
+        [int]$PollSeconds = 2
+    )
+    if (@(Get-Process -Name "devbridge-service" -ErrorAction SilentlyContinue).Count -eq 0) {
+        return [pscustomobject]@{ Idle = $true; Reason = "service-not-running"; Detail = "no devbridge-service process" }
+    }
+    $polls = [int][Math]::Ceiling($TimeoutSeconds / [Math]::Max(1, $PollSeconds))
+    for ($i = 0; ; $i++) {
+        $read = Get-DevBridgeDeviceJobsInFlight
+        if ($read.Answered -and $null -eq $read.InFlight) {
+            return [pscustomobject]@{ Idle = $true; Reason = "unknown"; Detail = $read.Detail }
+        }
+        if ($read.Answered -and $read.InFlight -eq 0) {
+            return [pscustomobject]@{ Idle = $true; Reason = "idle"; Detail = $read.Detail }
+        }
+        if ($i -ge $polls) {
+            $why = if ($read.Answered) { "device-jobs-active" } else { "status-unreadable" }
+            return [pscustomobject]@{ Idle = $false; Reason = $why; Detail = "$($read.Detail) after ${TimeoutSeconds}s" }
+        }
+        if ($read.Answered) {
+            Write-Host "  $($read.InFlight) device job(s) in flight (receipt / card payment) -- waiting before the service stop..."
+        } else {
+            Write-Host "  the running service does not answer ($($read.Detail)) -- asking again before the service stop..."
+        }
+        Start-Sleep -Seconds $PollSeconds
+    }
+}
+
 # Stop every DevBridge tray app -- devbridge-app.exe and the legacy
 # DevBridge.exe -- in ALL user sessions BEFORE the NSIS installer runs (issue
 # #93). The Tauri NSIS installer aborts with exit code 2 in silent mode while
@@ -217,12 +278,25 @@ function Install-DevBridgePackage {
         [AllowEmptyString()][string]$TargetVersion,
         [Parameter(Mandatory)][string]$InstallDir,
         [AllowEmptyCollection()][object[]]$PostInstallArgs = @(),
-        [int]$UnlockTimeoutSeconds = 30
+        [int]$UnlockTimeoutSeconds = 30,
+        [int]$DeviceJobWaitSeconds = 120
     )
     $svcExe = Join-Path $InstallDir "devbridge-service.exe"
     $completed = $false
     $restored = $false
     $traysStopped = 0
+    # --- Never stop the service while a device job runs (issue #199) ---
+    # The LAST step before the stop: nothing else runs between the read that
+    # saw no device job and Stop-ScheduledTask. Busy after the wait = refuse
+    # here, BEFORE the try: nothing is stopped, so nothing needs restoring.
+    $deviceGate = Wait-DevBridgeDeviceJobsIdle -TimeoutSeconds $DeviceJobWaitSeconds
+    Write-Host "Device-job check before the service stop: $($deviceGate.Reason) ($($deviceGate.Detail))"
+    if ($deviceGate.Reason -eq "unknown") {
+        Write-Warning "The running DevBridge service does not report device jobs ($($deviceGate.Detail)) -- stopping it without that check"
+    }
+    if (-not $deviceGate.Idle) {
+        throw "A device job (eKasa receipt / card payment) may still be in flight ($($deviceGate.Reason): $($deviceGate.Detail)) -- DevBridgeService NOT stopped, nothing was changed; run the upgrade again later (or stop DevBridgeService yourself first)"
+    }
     try {
         # --- Stop running service so NSIS can replace the binary --
         # NSIS silently skips overwriting a file it can't open exclusively. If
