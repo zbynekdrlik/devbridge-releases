@@ -14,6 +14,11 @@
 #     C:\ProgramData\DevBridge\autoupdate.disabled disables the whole task.
 #   * Skip-if-printing: reads the dashboard /api/status active_jobs and refuses
 #     to restart the service while a job is downloading/printing.
+#   * Skip-if-device-jobs (#199): refuses while /api/status
+#     device_jobs_in_flight > 0 (an eKasa receipt, a card payment held until
+#     its commit, a file.write, the TIM safety balance) or while the service
+#     does not report it (older than 0.8.100). install.ps1 checks it AGAIN
+#     right before it stops the service (the download takes minutes).
 #   * Fail-safe: any error (version read, GitHub fetch, parse) makes the task
 #     a NO-OP and exits 0 — the running service is never half-upgraded.
 #   * Failed install: install.ps1 restores the service itself, and the catch
@@ -107,20 +112,33 @@ function Test-DevBridgeAutoUpdateDisabled {
 }
 
 # Decide whether it is safe to restart the service for an upgrade given the
-# dashboard's reported active_jobs count. Returns
-# [pscustomobject]@{ Safe = [bool]; Reason = [string] } where Reason is
-# idle | jobs-active | status-unknown.
+# dashboard's reported active_jobs (print jobs) and device_jobs_in_flight
+# (issue #199: eKasa receipts, card payments, file.write, the safety balance)
+# counts. Returns [pscustomobject]@{ Safe = [bool]; Reason = [string] } where
+# Reason is idle | jobs-active | status-unknown | device-jobs-active |
+# device-jobs-unknown.
 #
-# A $null ActiveJobs (status unreachable / field missing) is treated as NOT safe
-# — we would rather skip this cycle and retry in 6h than risk interrupting a job
-# we could not account for. Only an explicit 0 is "idle".
+# A $null count (status unreachable / field missing) is treated as NOT safe
+# -- we would rather skip this cycle and retry in 6h than risk interrupting a job
+# we could not account for. Only explicit zeros are "idle". A service older
+# than 0.8.100 has no device_jobs_in_flight: device-jobs-unknown (store 460,
+# 4.12.2026: "idle" by active_jobs alone while a receipt was about to run).
 function Test-DevBridgeSafeToUpdate {
-    param([Nullable[int]]$ActiveJobs)
+    param(
+        [Nullable[int]]$ActiveJobs,
+        [Nullable[int]]$DeviceJobsInFlight
+    )
     if ($null -eq $ActiveJobs) {
         return [pscustomobject]@{ Safe = $false; Reason = "status-unknown" }
     }
     if ($ActiveJobs -gt 0) {
         return [pscustomobject]@{ Safe = $false; Reason = "jobs-active" }
+    }
+    if ($null -eq $DeviceJobsInFlight) {
+        return [pscustomobject]@{ Safe = $false; Reason = "device-jobs-unknown" }
+    }
+    if ($DeviceJobsInFlight -gt 0) {
+        return [pscustomobject]@{ Safe = $false; Reason = "device-jobs-active" }
     }
     return [pscustomobject]@{ Safe = $true; Reason = "idle" }
 }
@@ -255,21 +273,29 @@ if (-not $decision.ShouldUpdate) {
     exit 0
 }
 
-# 5. Skip-if-printing: do not interrupt a job mid-page. Read active_jobs from the
-#    local dashboard. A failure to read => treat as unknown => skip this cycle.
+# 5. Skip-if-printing / skip-if-device-jobs: do not interrupt a job mid-page,
+#    nor a till's eKasa receipt / card payment (#199). Read active_jobs and
+#    device_jobs_in_flight from the local dashboard. A failure to read =>
+#    treat as unknown => skip this cycle.
 $activeJobs = $null
+$deviceJobs = $null
 try {
     $status = Invoke-RestMethod -Uri $dashboardUrl -TimeoutSec 10
     if ($null -ne $status.active_jobs) {
         $activeJobs = [int]$status.active_jobs
-        Write-Log "Dashboard active_jobs = $activeJobs."
     } else {
         Write-Log "Dashboard /api/status has no 'active_jobs' field (older service?). Treating as unknown." "WARN"
     }
+    if ($null -ne $status.device_jobs_in_flight) {
+        $deviceJobs = [int]$status.device_jobs_in_flight
+    } else {
+        Write-Log "Dashboard /api/status has no 'device_jobs_in_flight' field (service older than 0.8.100). Treating device jobs as unknown." "WARN"
+    }
+    Write-Log "Dashboard active_jobs = $activeJobs, device_jobs_in_flight = $deviceJobs."
 } catch {
-    Write-Log "Failed to read dashboard /api/status: $_. Treating active jobs as unknown." "WARN"
+    Write-Log "Failed to read dashboard /api/status: $_. Treating active jobs and device jobs as unknown." "WARN"
 }
-$safe = Test-DevBridgeSafeToUpdate -ActiveJobs $activeJobs
+$safe = Test-DevBridgeSafeToUpdate -ActiveJobs $activeJobs -DeviceJobsInFlight $deviceJobs
 Write-Log "Safe-to-update check: Safe=$($safe.Safe) Reason=$($safe.Reason)."
 if (-not $safe.Safe) {
     Write-Log "Not safe to update right now ($($safe.Reason)). Will retry next cycle. Exiting no-op."
@@ -298,6 +324,7 @@ try {
     Write-Log "Could not start the install transcript ${installLog}: $_" "WARN"
 }
 $updateFailed = $false
+$updateDeferred = $false
 try {
     $env:DEVBRIDGE_VERSION = $latest
     $installScript = "https://raw.githubusercontent.com/$repo/main/install.ps1"
@@ -312,9 +339,18 @@ try {
         Write-Log "Auto-update ran but installed version did not change (still $newInstalled). Investigate the install.ps1 output in $installLog." "WARN"
     }
 } catch {
-    $updateFailed = $true
-    Write-Log "Auto-update FAILED while running install.ps1: $_ (its output: $installLog)" "ERROR"
-    # issue #93: a failed update must never leave the store without printing.
+    # issue #199: install.ps1 refused to stop the service while a device job
+    # ran (or its status could not be read) -- nothing was changed: a planned
+    # deferral, retried next cycle, not a failure.
+    if ("$_" -like "*DevBridgeService NOT stopped, nothing was changed*") {
+        $updateDeferred = $true
+        Write-Log "Auto-update DEFERRED: install.ps1 did not stop the service: $_ Will retry next cycle." "WARN"
+    } else {
+        $updateFailed = $true
+        Write-Log "Auto-update FAILED while running install.ps1: $_ (its output: $installLog)" "ERROR"
+    }
+    # issue #93: a failed update must never leave the store without printing
+    # (after a deferral it finds the service running -- defense in depth).
     try {
         $safetyNet = Start-DevBridgeServiceIfStopped
         $safetyLevel = if ($safetyNet.Running) { "INFO" } else { "ERROR" }
@@ -335,5 +371,6 @@ if ($updateFailed) {
     exit 1
 }
 
-Write-Log "=== DevBridge auto-update check finished ==="
+$finish = if ($updateDeferred) { "finished (deferred: device job in flight)" } else { "finished" }
+Write-Log "=== DevBridge auto-update check $finish ==="
 exit 0
