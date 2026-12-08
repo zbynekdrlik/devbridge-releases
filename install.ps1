@@ -483,6 +483,11 @@ function Get-DevBridgePostInstallArgs {
     if ($Env.DEVBRIDGE_ODOO_ROTATE_180)      { $postArgs += "-OdooRotate180:$($Env.DEVBRIDGE_ODOO_ROTATE_180)" }
     if ($Env.DEVBRIDGE_ODOO_X_OFFSET_DOTS)   { $postArgs += "-OdooXOffsetDots:$($Env.DEVBRIDGE_ODOO_X_OFFSET_DOTS)" }
     if ($Env.DEVBRIDGE_ODOO_Y_OFFSET_DOTS)   { $postArgs += "-OdooYOffsetDots:$($Env.DEVBRIDGE_ODOO_Y_OFFSET_DOTS)" }
+    # issue #206: the label printer (a Zebra next to a laser), its language
+    # and how a chunk is confirmed.
+    if ($Env.DEVBRIDGE_ODOO_LOCAL_PRINTER)   { $postArgs += "-OdooLocalPrinter";      $postArgs += $Env.DEVBRIDGE_ODOO_LOCAL_PRINTER }
+    if ($Env.DEVBRIDGE_ODOO_LANGUAGE)        { $postArgs += "-OdooLanguage";          $postArgs += $Env.DEVBRIDGE_ODOO_LANGUAGE }
+    if ($Env.DEVBRIDGE_ODOO_CONFIRM)         { $postArgs += "-OdooConfirm";           $postArgs += $Env.DEVBRIDGE_ODOO_CONFIRM }
     # issue #99: Odoo device-job source (pokladna). DEVBRIDGE_POKLADNA_API_KEY is
     # likewise NOT forwarded (post-install.ps1 reads it from the environment);
     # the wait as ONE -Name:value argument like the offsets above.
